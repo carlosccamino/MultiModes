@@ -13,7 +13,7 @@ depending on the type of analysis you want to perform.
 Author: Javier Pascual Granado (IAA-CSIC)
 - Adapted from the original code from David Pamos Ortega (UGR).
 
-Contributors: Antonio García, Sebastiano de Franciscis, Cristian Rodrigo
+Contributors: Antonio García, Sebastiano de Franciscis, Cristian Rodrigo and Carlos Camino
 
 Version: 0.1.4 (see CHANGES)
 16:10 feb 20, 2026
@@ -33,9 +33,21 @@ import argparse
 import glob
 from timeit import default_timer as timer
 import nifty_ls
+import sys
+import multiprocessing as mp
+import glob
 
 
 # ---- GLOBAL VARIABLES ----
+
+"""
+Enabling Multiprocessing environment to force 1 core per process
+"""
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
+os.environ['VECLIB_MAXIMUM_THREADS'] = '1'
+os.environ['NUMEXPR_NUM_THREADS'] = '1'
 
 """ boxR is the number of bins to use for noise estimation
 Reasonable values for boxR range from 4 to 40, depending on the duration of the time series
@@ -258,6 +270,9 @@ def lightcurve(file, isfits, isascii, timecol, fluxcol, header_lines):
         time = data[:,timecol-1]     # extract times
         fluxes = data[:,fluxcol-1]  # extract fluxes
 
+    else:
+        raise ValueError('Input file type was not recognised.')
+
     time = time - time[0]
     T = time[-1] - time[0]
     N = len(time)
@@ -329,12 +344,32 @@ def arguments(agrv):
                             containing a list of files')
     parser.add_argument('--file', type=str, help='Select a single \
                             file to be opened')
+    parser.add_argument('-m', '--multiprocessing', action='store_true',
+                        required=False, help='Use multiprocessing. Requires --d.')
+    parser.add_argument('-np', '--num_processes', type=int, required=False, 
+                        help='Number of processes to use.')
     args = parser.parse_args(agrv)
+
+    # Argument validation
+    if args.multiprocessing:
+
+        if args.d is None:
+            parser.error("-m requires -d")
+
+        if args.file is not None:
+            parser.error("--file cannot be used together with -m")
+
+    else:
+        if args.num_processes is not None:
+            parser.error("-np can only be used together with -m")
+
+        if (args.d is None) == (args.file is None):
+            parser.error("Without -m, you must specify either -d or --file")
 
     return args
 
 # Here begins the main part of the code
-def multimodes(args, dash = 100*'-'): 
+def multimodes(args, multipro_input=None, dash = 100*'-'): 
 
     # Initializing the necessary lists
 
@@ -370,13 +405,19 @@ def multimodes(args, dash = 100*'-'):
     if os.path.isfile(paramname):
         with open(paramname, 'r') as file:
             for line in file:
-                line.replace("\n", "")
+                line = line.replace("\n", "")
                 if line.startswith("sim_fit_n"):
                     sim_fit_n = int(line.split(' ')[1])
                 if line.startswith("osratio"):
                     osratio = float(line.split(' ')[1])
                 if line.startswith("max_freq"):
-                    max_freq = float(line.split(' ')[1])
+                    # Accept either a numerical maximum frequency or the Nyquist keyword.
+                    max_freq_value = line.split()[1]
+
+                    if max_freq_value.lower() == "nyquist":
+                        max_freq = "nyquist"
+                    else:
+                        max_freq = float(max_freq_value)
                 if line.startswith("max_fap"):
                     max_fap = float(line.split(' ')[1])
                 if line.startswith("min_snr"):
@@ -406,6 +447,37 @@ def multimodes(args, dash = 100*'-'):
     else:
         print('No param file. Default values will be used:')
 
+    # Checks on the validity of the params specified in ini.txt
+
+    if stop not in ('SNR', 'FAP'):
+        raise ValueError("stop must be either 'SNR' or 'FAP'.")
+
+    if noise_method not in ('hf', 'g', 'box'):
+        raise ValueError("noise_method must be 'hf', 'g' or 'box'.")
+
+    if osratio <= 0:
+        raise ValueError('osratio must be positive.')
+    
+    # Maximum frequency validation.
+    # Nyquist is calculated separately for each light curve.
+    if isinstance(max_freq, str):
+    
+        if max_freq != "nyquist":
+            raise ValueError(
+                "max_freq must be a positive number or 'Nyquist'."
+            )
+    
+    else:
+    
+        if not np.isfinite(max_freq) or max_freq <= 0:
+            raise ValueError('max_freq must be positive.')
+
+    if sim_fit_n < 1:
+        raise ValueError('sim_fit_n must be at least 1.')
+
+    if max_iter < 0:
+        raise ValueError('max_iter cannot be negative.')
+
 
     print('Number of frequencies of the simultaneous fit: ' + str(sim_fit_n))
     print('Samples per peak: ' + str(osratio))
@@ -419,42 +491,127 @@ def multimodes(args, dash = 100*'-'):
     # Creating the list with all the files
     isfits = False
     isascii = False
-    if args.d:
-        pth = './'+args.d+'/'
-        fits_files = [f for f in glob.glob(pth+'*.fits')]
-        ascii_files = [f for f in glob.glob(pth+'*.dat')]
-        if len(ascii_files) == 0:
-            ascii_files = [f for f in glob.glob(pth+'*.txt')]
-            
-        if len(ascii_files) == 0:
-            if len(fits_files) == 0:
-                print("No input files found.")
 
-            fname = [os.path.splitext(f)[0] for f in fits_files]
-            fits_files = sorted(fits_files)
-            filepath = fits_files
+
+    if args.multiprocessing:
+    
+        if not args.d:
+            raise ValueError(
+                'Multiprocessing requires --d.'
+            )
+    
+        if multipro_input is None:
+            raise ValueError(
+                'No input file was provided to the worker process.'
+            )
+    
+        pth = os.path.abspath(os.path.expanduser(args.d))
+    
+        # The worker receives one concrete light-curve file.
+        filepath = [multipro_input]
+    
+        rel_path = os.path.relpath(
+            multipro_input,
+            pth
+        )
+    
+        fname = [
+            os.path.splitext(rel_path)[0]
+        ]
+    
+        if multipro_input.endswith('.fits'):
             isfits = True
+    
+        elif (
+            multipro_input.endswith('.dat')
+            or multipro_input.endswith('.txt')
+        ):
+            isascii = True
+    
         else:
-            fname = [os.path.splitext(f)[0] for f in ascii_files]
-            ascii_files = sorted(ascii_files)
-            filepath = ascii_files
-            isascii = True
+            raise ValueError(
+                'Input file must have .fits, .dat or .txt extension.'
+            )
+    
+    elif args.d:
+    
+        pth = os.path.abspath(os.path.expanduser(args.d))
 
-        fname = sorted(fname)
+        fits_files = sorted(
+            glob.glob(os.path.join(pth, '*.fits'))
+        )
 
-    else:
-        pth = './/'
-        fname = list(os.path.splitext(args.file))
-        if fname[1] == '.fits':
-            fits_files = ['./'+args.file]
+        ascii_files = sorted(
+            glob.glob(os.path.join(pth, '*.dat'))
+        )
+    
+        if len(ascii_files) == 0:
+            ascii_files = sorted(
+                glob.glob(os.path.join(pth, '*.txt'))
+            )
+    
+        if len(ascii_files) == 0:
+        
+            if len(fits_files) == 0:
+                raise FileNotFoundError(
+                    "No input files found in "+ pth
+                )
+    
             filepath = fits_files
             isfits = True
-        elif fname[1] == '.dat' or fname[1] == '.txt':
-            ascii_files = ['./'+args.file]
+    
+        else:
+
             filepath = ascii_files
             isascii = True
 
-        fname = [fname[0]]
+        # Extracting file names after sorting the input paths.
+        fname = [
+            os.path.splitext(f)[0]
+            for f in filepath
+        ]
+    else:
+
+        if not args.file:
+            raise ValueError(
+                'Either --d or --file must be provided.'
+            )
+
+        # Expand home directory and resolve relative paths.
+        input_file = os.path.abspath(
+            os.path.expanduser(args.file)
+        )
+
+        # Check that the input file exists.
+        if not os.path.isfile(input_file):
+            raise FileNotFoundError(
+                f'Input file not found: {input_file}'
+            )
+
+        # Identify the input file format.
+        extension = os.path.splitext(input_file)[1].lower()
+
+        if extension == '.fits':
+
+            filepath = [input_file]
+            isfits = True
+
+        elif extension in ('.dat', '.txt'):
+
+            filepath = [input_file]
+            isascii = True
+
+        else:
+
+            raise ValueError(
+                'Input file must have .fits, .dat or .txt extension.'
+            )
+
+        # Use only the file name, without its extension,
+        # to construct the output directory.
+        fname = [
+            os.path.splitext(os.path.basename(input_file))[0]
+        ]
 
     # Starting with the iterative analysis
     columns = ['Number',
@@ -478,6 +635,25 @@ def multimodes(args, dash = 100*'-'):
                           timecol=timecol, fluxcol=fluxcol, header_lines=header_lines)  # Extracting data of every light curve
         time = data[0]     # Time vector
         lc = data[1]       # Light curve
+        # Computing the maximum frequency independently for each light curve.
+        # For Nyquist mode, the median positive sampling interval is used.
+        if max_freq == "nyquist":
+        
+            cadence = np.diff(time)
+            cadence = cadence[np.isfinite(cadence) & (cadence > 0)]
+        
+            if len(cadence) == 0:
+                raise ValueError(
+                    'Cannot calculate Nyquist frequency: '
+                    'no positive sampling intervals were found.'
+                )
+        
+            max_freq_lc = 1.0 / (2.0 * np.median(cadence))
+        
+        else:
+            max_freq_lc = float(max_freq)
+
+
         T = data[2]        # Total time span
         N = data[3]        # Number of points
         R = data[4]        # Rayleigh resolution
@@ -485,21 +661,93 @@ def multimodes(args, dash = 100*'-'):
         sigma_lc = stats.sem(list(lc))  # 1-sigma error of fluxes
         sigma_amp = np.sqrt(2/N)*sigma_lc  # 1-sigma error of the amplitude
 
-        # Define the path for the output
+        # ==============================================================
+        # DEFINE OUTPUT PATH
+        # ==============================================================
 
-        if os.path.isfile(paramname):
-            if args.d:
-                ofolder = './results/' + pth[2:-1] + '+' + paramname[:-4] + '/'
-                filesp = nm[2:].split('/')
-                file = filesp[1]
-                newpath = ofolder + file + '/'
-                
+        if args.d:
+        
+            # Get the input directory name independently of the path format.
+            input_dir_name = os.path.basename(
+                os.path.normpath(
+                    os.path.abspath(os.path.expanduser(args.d))
+                )
+            )
+
+            # Create the main output directory.
+            if os.path.isfile(paramname):
+            
+                parameter_name = os.path.splitext(
+                    os.path.basename(paramname)
+                )[0]
+
+                ofolder = os.path.join(
+                    './results',
+                    input_dir_name + '+' + parameter_name
+                )
+
             else:
-                ofolder = './results/' + '+' + paramname[:-4] + '/'
-                newpath = ofolder + nm + '/' 
-                
+            
+                ofolder = os.path.join(
+                    './results',
+                    input_dir_name
+                )
+
+            # Each light curve gets its own output directory.
+            if args.multiprocessing:
+            
+                # nm is relative to the input directory in multiprocessing.
+                newpath = os.path.join(
+                    ofolder,
+                    nm,
+                    ''
+                )
+
+            else:
+            
+                # nm contains the full input path in sequential mode.
+                # Only the light-curve filename is used for the output folder.
+                newpath = os.path.join(
+                    ofolder,
+                    os.path.basename(nm),
+                    ''
+                )
+
         else:
-            newpath = './results/' + nm + '/'
+        
+            # ==============================================================
+            # SINGLE FILE OUTPUT PATH
+            # ==============================================================
+
+            # Get the light-curve filename without its extension.
+            lightcurve_name = os.path.basename(nm)
+
+            if os.path.isfile(paramname):
+            
+                # Get parameter file name independently of its path.
+                parameter_name = os.path.splitext(
+                    os.path.basename(paramname)
+                )[0]
+
+                # Main output directory.
+                ofolder = os.path.join(
+                    './results',
+                    '+' + parameter_name
+                )
+
+                newpath = os.path.join(
+                    ofolder,
+                    lightcurve_name,
+                    ''
+                )
+
+            else:
+            
+                newpath = os.path.join(
+                    './results',
+                    lightcurve_name,
+                    ''
+                )
 
         if not os.path.exists(newpath):
             os.makedirs(newpath)
@@ -536,7 +784,7 @@ def multimodes(args, dash = 100*'-'):
         print(dash)
 
         while n <= sim_fit_n:
-            ls = periodogram(time, lc, osratio=osratio, max_freq=max_freq)
+            ls = periodogram(time, lc, osratio=osratio, max_freq=max_freq_lc)
             freq = ls[3]  # freq at max power
             amp = ls[4]   # amp at max power
             imax = ls[6]  # index of max power
@@ -558,7 +806,7 @@ def multimodes(args, dash = 100*'-'):
                                                     data[3]))
 
             if parade == min_snr:
-                if snr > parade and num < max_iter:  # Stop criterion
+                if snr > parade and num <= max_iter:  # Stop criterion
                     snr_or_faps.append(snr)
                     all_rms.append(rms)
                     all_sigma_amps.append(sigma_amp)
@@ -641,7 +889,7 @@ def multimodes(args, dash = 100*'-'):
                     break
 
             elif parade == max_fap:
-                if fap < parade:  # Stop criterion
+                if fap < parade and num <= max_iter:  # Stop criterion
                     snr_or_faps.append(fap)
                     all_rms.append(rms)
                     all_sigma_amps.append(sigma_amp)
@@ -816,6 +1064,39 @@ def multimodes(args, dash = 100*'-'):
 
     return
 
+
+def multimodes_wrapper(packed_args):
+    '''
+    Wrapper for multiprocessing.
+
+    Each worker receives the global argparse Namespace and one
+    individual light-curve path.
+    '''
+    args, multipro_input = packed_args
+    
+    try:
+        multimodes(
+            args,
+            multipro_input=multipro_input
+        )
+        return multipro_input, None
+
+    except Exception as exc:
+        import traceback
+
+        print(
+            f"\n[ERROR] Fallo procesando: {multipro_input}",
+            flush=True
+        )
+        print(
+            f"[ERROR] {type(exc).__name__}: {exc}",
+            flush=True
+        )
+        traceback.print_exc()
+
+        error_message = f"{type(exc).__name__}: {exc}"
+        return multipro_input, error_message
+
 #=========================================
 
 if __name__ == "__main__":
@@ -831,8 +1112,121 @@ if __name__ == "__main__":
     # Reading the arguments
     args = arguments(agrv = sys.argv[1:])
 
-    # Calling the primary function
-    multimodes(args)
+    if args.multiprocessing:
+        total_cores = os.cpu_count() or 1
+
+        # Manual number of processes.
+        if args.num_processes is not None:
+
+            safe_cores = max(
+                1,
+                min(
+                    args.num_processes,
+                    total_cores
+                )
+            )
+
+            print(
+                f'[*] MOTOR HPC: Using '
+                f'{safe_cores} processes '
+                f'(requested: {args.num_processes}, '
+                f'available: {total_cores}).'
+            )
+
+        # Automatic 80% rule.
+        else:
+
+            safe_cores = max(
+                1,
+                int(total_cores * 0.8)
+            )
+
+            print(
+                f'[*] MOTOR HPC: Using '
+                f'{safe_cores} of '
+                f'{total_cores} available cores '
+                f'(80% rule).'
+            )
+
+        # ----------------------------------------------------------
+        # Recursive search for input light curves.
+        # ----------------------------------------------------------
+
+        # Absolute input directory, supporting relative, absolute and home paths.
+        input_dir = os.path.abspath(
+            os.path.expanduser(args.d)
+        )
+
+        # Recursive search for input light curves.
+        lc_files = glob.glob(
+            os.path.join(input_dir, '**', '*.fits'),
+            recursive=True
+        )
+
+        if not lc_files:
+        
+            lc_files = glob.glob(
+                os.path.join(input_dir, '**', '*.dat'),
+                recursive=True
+            )
+
+        if not lc_files:
+        
+            lc_files = glob.glob(
+                os.path.join(input_dir, '**', '*.txt'),
+                recursive=True
+            )
+
+        if not lc_files:
+
+            raise FileNotFoundError(
+                'No input light-curve files were found in '
+                + args.d
+            )
+
+        print(
+            f'[*] Found {len(lc_files)} input files.'
+        )
+
+        # One task = one complete light-curve analysis.
+        input_data = [
+            (args, lc_file)
+            for lc_file in lc_files
+        ]
+
+        # ----------------------------------------------------------
+        # Small chunks are preferable because individual stars can
+        # have very different execution times.
+        # ----------------------------------------------------------
+
+        chunksize = 1
+
+        print(
+            f'[*] Parallel execution enabled '
+            f'(processes={safe_cores}, chunksize={chunksize}).'
+        )
+
+        with open('failed_lc.txt', 'w', encoding='utf-8') as failed_file:
+            with mp.Pool(
+                processes=safe_cores
+            ) as pool:
+
+                for filepath, error_message in pool.imap_unordered(
+                    multimodes_wrapper,
+                    input_data,
+                    chunksize=chunksize
+                ):
+                    if error_message is not None:
+                        failed_file.write(
+                            f'Archivo: {filepath}\n'
+                            f'Error: {error_message}\n\n'
+                        )
+                        failed_file.flush()
+
+    else:
+
+        # Calling the primary function
+        multimodes(args)
 
     # Finishing the execution
     print(dash)
