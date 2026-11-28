@@ -19,6 +19,16 @@ Version: 0.1.4 (see CHANGES)
 16:10 feb 20, 2026
 """
 
+
+import os
+"""
+Enabling Multiprocessing environment to force 1 core per process
+"""
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
+os.environ['VECLIB_MAXIMUM_THREADS'] = '1'
+os.environ['NUMEXPR_NUM_THREADS'] = '1'
 import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -28,7 +38,6 @@ from astropy.io import fits
 from lmfit import Parameters, minimize
 from scipy import stats
 from scipy.optimize import curve_fit
-import os
 import argparse
 import glob
 from timeit import default_timer as timer
@@ -39,15 +48,6 @@ import glob
 
 
 # ---- GLOBAL VARIABLES ----
-
-"""
-Enabling Multiprocessing environment to force 1 core per process
-"""
-os.environ['OMP_NUM_THREADS'] = '1'
-os.environ['OPENBLAS_NUM_THREADS'] = '1'
-os.environ['MKL_NUM_THREADS'] = '1'
-os.environ['VECLIB_MAXIMUM_THREADS'] = '1'
-os.environ['NUMEXPR_NUM_THREADS'] = '1'
 
 """ boxR is the number of bins to use for noise estimation
 Reasonable values for boxR range from 4 to 40, depending on the duration of the time series
