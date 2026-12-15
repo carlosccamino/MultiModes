@@ -31,7 +31,7 @@ Python >=3.8 with the following modules installed:
 
 ## Optional parameters:
 - sim_fit_n (20 by default): Number of simultaneous peaks to be fitted before extracting to the original light curve for obtaining the residual
-- max_freq (100 by default): Maximum value of the analysed frequencies
+- max_freq (100 by default): Maximum value of the analysed frequencies. Set to `Nyquist` to calculate the Nyquist frequency separately for each light curve, using half the reciprocal of its median positive sampling interval.
 - osratio (5 by default): oversampling factor. Compare with low, medium and high (10, 15, 20x) in Period04. 
 - stop (SNR by default): Stop criterion, FAP or SNR.
 - min_snr (4 by default, Breger 1993): Minimum signal to noise ratio to detect a frequency
@@ -41,7 +41,7 @@ Python >=3.8 with the following modules installed:
 - save_data_res (default is 0): save data of residual every xx iterations
 - save_freq_list (default is 0): parameter allows to save intermediate results files each xx iterations (must be a multiple of sim_fit_n).
 - save_plot_resps (default is 0): write residual spectrum after last iteration (binary flag)
-- max_iter (default is 1000): maximum number of iterations
+- max_iter (default is 1000): maximum number of frequencies to extract from each light curve. A value of 0 sets a very high limit (1,000,000).
 - header_lines (default is 1): skip xx header lines
 - clean_close (0 by default): remove the less significant frequencies that are closer than Rayleigh (i.e. might be spurious). This might be useful only when osratio>1.
 - noise_method ('hf' by default): allows to choose the method to estimate the noise level. Three options are possible: 'hf' is based on the mean amplitude in the range of highest frequencies (where no signal is expected). 'g' is based on the median amplitude along the whole spectrum, and 'box' is based on the median of the background inside a box centered around the peak of maximum amplitude.
@@ -63,6 +63,14 @@ Screen output shows the parameters for the peak at maximum amplitude of the Lomb
 `python MultiModes2.py --d <lightcurves_directory>`
 or alternatively
 `python MultiModes2.py --file <lightcurve_file>`
+
+To process all light curves in a directory using multiprocessing, run:
+`python MultiModes2.py --d <lightcurves_directory> --multiprocessing`
+or use the short option:
+`python MultiModes2.py --d <lightcurves_directory> -m`
+The input directory is searched recursively. By default, the program uses 80% of the available CPU cores. Set the number of worker processes with `-np`, for example:
+`python MultiModes2.py --d <lightcurves_directory> -m -np 4`
+Multiprocessing searches for `.fits` files first; if none are found, it searches for `.dat`, then `.txt`. Therefore, process one file format per run. Failed light curves are recorded in `failed_lc.txt` in the current working directory; this file is overwritten at the start of each multiprocessing run.
 
 If you want to use other parameter file than ini.txt you can call the program using the flag --p <ini_file>. For example, 
 `python MultiModes2.py --file lightcurve.dat --p ini2.txt`
